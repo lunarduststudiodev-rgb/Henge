@@ -26,6 +26,12 @@ extension Device {
 
     /// Pushes the host device identity to `VMAppleCfg` before booting or installing a Mac.
     static func applyHostIdentity() {
+        // Test: macOS 15 stays at the Apple logo (no GPU frame) with the iPad's name here. Keep Apple's own
+        // virtual Mac identity ("VM0001", "Apple M1 (Virtual)") unless HENGE_HOST_IDENTITY=1 is set.
+        guard ProcessInfo.processInfo.environment["HENGE_HOST_IDENTITY"] == "1" else {
+            henge_vm_set_device_info("", "")
+            return
+        }
         let id = hostIdentity
         henge_vm_set_device_info(id.modelName, id.socName)
     }
