@@ -3629,6 +3629,20 @@ static void set_attachment(MTLRenderPassAttachmentDescriptor *d, const HvPassAtt
         MTLSize a, b;
         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
         uint64_t grid[3] = {a.width, a.height, a.depth}, group[3] = {b.width, b.height, b.depth};
+        /* macOS 13 sizes some groups from a thread count it was never told (it reads 0): dispatchThreads 0x1x1, which
+           Metal would refuse. Its grid is whole, and dispatchThreads takes any group: one SIMD-group wide runs it all. */
+        if (tag == 202 && cur_compute && (!b.width || !b.height || !b.depth) && a.width && a.height && a.depth) {
+            NSUInteger w = cur_compute.threadExecutionWidth, most = cur_compute.maxTotalThreadsPerThreadgroup;
+            if (!w || w > most) w = most;
+            if (w) {
+                static int repaired;
+                if (repaired++ < 3)
+                    fprintf(stderr, "hengevm: pvg-metal: dispatchThreads in groups of %lux%lux%lu given groups of %lux1x1 (macOS 13's empty group)\n",
+                            (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth, (unsigned long)w);
+                b = MTLSizeMake(w, 1, 1);
+                group[0] = w, group[1] = group[2] = 1;
+            }
+        }
         const char *bad = hv_pvg_grid_problem(tag == 202, grid, group, cur_compute.maxTotalThreadsPerThreadgroup);
         if (bad) {
             [self complain:[NSString stringWithFormat:@"dispatch of %lux%lux%lu groups of %lux%lux%lu: %s (tag %u; its pipeline: at most %lu threads a group, %lu wide, %lu bytes of its own)",
