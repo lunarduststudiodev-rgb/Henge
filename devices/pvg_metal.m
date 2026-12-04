@@ -440,6 +440,8 @@ static void over_surface(HvObject *o) {
     /* The pipeline in the open encoder, for what its dispatches may ask */
     id<MTLRenderPipelineState> cur_render;
     id<MTLComputePipelineState> cur_compute;
+    /* The textures bound in the open compute encoder by index (0-31): macOS 13's empty-group dispatches are sized from them */
+    id<MTLTexture> cur_compute_tex[32];
     /* Mapper fences complete here (hv_pvg_lite_mapper_done takes the device lock): never on a thread the device
        lock's holder may wait for, such as the GPU's completion handlers while a save waits for the GPU. */
     dispatch_queue_t mapper_q;
@@ -3609,6 +3611,7 @@ static void set_attachment(MTLRenderPassAttachmentDescriptor *d, const HvPassAtt
             strong[i] = tx;
             items[i] = tx;
             if (tx && (tx.usage & MTLTextureUsageShaderWrite)) mark_guest_stale(to);
+            if (index + i < 32) cur_compute_tex[index + i] = tx;
         }
         [e setTextures:items withRange:NSMakeRange(index, count)];
         break;
@@ -3641,6 +3644,41 @@ static void set_attachment(MTLRenderPassAttachmentDescriptor *d, const HvPassAtt
                             (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth, (unsigned long)w);
                 b = MTLSizeMake(w, 1, 1);
                 group[0] = w, group[1] = group[2] = 1;
+            }
+        }
+        /* And dispatchThreadgroups in groups of 32x0 with a grid 2^64-1 high: it divided its image's height by that 0. Its
+           grid's width is the image's width over 32, so the image is one bound here that is that wide (one it writes
+           first): its height, over the rows a group this pipeline really takes, is the grid's height. */
+        if (tag == 200 && cur_compute && b.width && !b.height && a.width && a.height > 0xffffffffull) {
+            NSUInteger w = b.width, d = b.depth ? b.depth : 1, rows = cur_compute.maxTotalThreadsPerThreadgroup / (w * d);
+            id<MTLTexture> pick = nil;
+            for (int pass = 0; pass < 2 && !pick; pass++)
+                for (int i = 0; i < 32; i++) {
+                    id<MTLTexture> t = cur_compute_tex[i];
+                    if (!t || (t.width + w - 1) / w != a.width) continue;
+                    if (pass == 0 && !(t.usage & MTLTextureUsageShaderWrite)) continue;
+                    if (!pick || t.height > pick.height) pick = t;
+                }
+            if (rows && pick) {
+                static int repaired;
+                NSUInteger high = (pick.height + rows - 1) / rows;
+                if (repaired++ < 5)
+                    fprintf(stderr, "hengevm: pvg-metal: dispatchThreadgroups %lux(2^64-1) of %lux0 given %lux%lu of %lux%lu, from a %lux%lu texture (macOS 13's empty group)\n",
+                            (unsigned long)a.width, (unsigned long)w, (unsigned long)a.width, (unsigned long)high, (unsigned long)w,
+                            (unsigned long)rows, (unsigned long)pick.width, (unsigned long)pick.height);
+                a.height = high, b.height = rows, b.depth = d;
+                grid[1] = high, group[1] = rows, group[2] = d;
+            } else {
+                static int missed;
+                if (missed++ < 5) {
+                    char seen[256] = "";
+                    for (int i = 0, at = 0; i < 32 && at < 200; i++)
+                        if (cur_compute_tex[i])
+                            at += snprintf(seen + at, sizeof seen - at, " %d:%lux%lu%s", i, (unsigned long)cur_compute_tex[i].width,
+                                           (unsigned long)cur_compute_tex[i].height, cur_compute_tex[i].usage & MTLTextureUsageShaderWrite ? "w" : "");
+                    fprintf(stderr, "hengevm: pvg-metal: dispatchThreadgroups %lux(2^64-1) of %lux0: no texture %lu groups wide to size it from (bound:%s)\n",
+                            (unsigned long)a.width, (unsigned long)w, (unsigned long)a.width, seen[0] ? seen : " none");
+                }
             }
         }
         const char *bad = hv_pvg_grid_problem(tag == 202, grid, group, cur_compute.maxTotalThreadsPerThreadgroup);
@@ -4589,6 +4627,7 @@ static uint32_t ids_from(id<MTLBuffer> b, uint64_t off, uint64_t size) { /* whol
     pipeline_tess = 1, pipeline_frec = 0, pipeline_fstep = 3, pipeline_cpsize = 4;
     tess_buf = nil, tess_off = tess_stride = 0;
     cur_render = nil, cur_compute = nil;
+    for (int i = 0; i < 32; i++) cur_compute_tex[i] = nil;
     pass_indirect = nil, pass_args = nil, indirect_next = 0;
     memset(bound, 0, sizeof bound);
 }
